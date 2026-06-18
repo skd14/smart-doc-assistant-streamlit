@@ -1,6 +1,7 @@
 streamlit
 groq
 PyPDF2
-chromadb
+faiss-cpu
 sentence-transformers
 python-dotenv
+numpy

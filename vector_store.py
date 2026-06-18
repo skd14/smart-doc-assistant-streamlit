@@ -1,26 +1,14 @@
-import chromadb
-from chromadb.config import Settings
-from chromadb.errors import NotFoundError
+import faiss
+import numpy as np
 from sentence_transformers import SentenceTransformer
 
 from pdf_processor import Chunk
 
-COLLECTION_NAME = "document_chunks"
-CHROMA_PATH = "./chroma_db"
 MODEL_NAME = "all-MiniLM-L6-v2"
 
-_client = None
-_model = None
-
-
-def _get_client() -> chromadb.PersistentClient:
-    global _client
-    if _client is None:
-        _client = chromadb.PersistentClient(
-            path=CHROMA_PATH,
-            settings=Settings(anonymized_telemetry=False),
-        )
-    return _client
+_model: SentenceTransformer | None = None
+_chunks: list[Chunk] = []
+_index: faiss.IndexFlatIP | None = None
 
 
 def _get_model() -> SentenceTransformer:
@@ -30,69 +18,45 @@ def _get_model() -> SentenceTransformer:
     return _model
 
 
-def _get_collection():
-    return _get_client().get_or_create_collection(
-        name=COLLECTION_NAME,
-        metadata={"hnsw:space": "cosine"},
-    )
+def _encode(texts: list[str]) -> np.ndarray:
+    embeddings = _get_model().encode(texts, normalize_embeddings=True)
+    return np.asarray(embeddings, dtype=np.float32)
 
 
 def store_chunks(chunks: list[Chunk]) -> None:
+    global _chunks, _index
+
     if not chunks:
+        _chunks = []
+        _index = None
         return
 
-    collection = _get_collection()
-    texts = [chunk["text"] for chunk in chunks]
-    embeddings = _get_model().encode(texts).tolist()
+    embeddings = _encode([chunk["text"] for chunk in chunks])
+    index = faiss.IndexFlatIP(embeddings.shape[1])
+    index.add(embeddings)
 
-    ids = [f"chunk_{chunk['chunk_index']}" for chunk in chunks]
-    metadatas = [
-        {
-            "page_number": chunk["page_number"],
-            "chunk_index": chunk["chunk_index"],
-        }
-        for chunk in chunks
-    ]
-
-    collection.add(
-        ids=ids,
-        embeddings=embeddings,
-        documents=texts,
-        metadatas=metadatas,
-    )
+    _chunks = list(chunks)
+    _index = index
 
 
 def search_similar(question: str, top_k: int = 3) -> list[Chunk]:
-    collection = _get_collection()
-
-    if collection.count() == 0:
+    if _index is None or not _chunks:
         return []
 
-    query_embedding = _get_model().encode([question]).tolist()
-    results = collection.query(
-        query_embeddings=query_embedding,
-        n_results=min(top_k, collection.count()),
-        include=["documents", "metadatas"],
-    )
+    query_embedding = _encode([question])
+    k = min(top_k, len(_chunks))
+    _, indices = _index.search(query_embedding, k)
 
-    chunks: list[Chunk] = []
-    documents = results.get("documents", [[]])[0]
-    metadatas = results.get("metadatas", [[]])[0]
+    results: list[Chunk] = []
+    for idx in indices[0]:
+        if idx < 0:
+            continue
+        results.append(_chunks[idx])
 
-    for document, metadata in zip(documents, metadatas):
-        chunks.append(
-            {
-                "text": document,
-                "page_number": int(metadata["page_number"]),
-                "chunk_index": int(metadata["chunk_index"]),
-            }
-        )
-
-    return chunks
+    return results
 
 
 def clear_store() -> None:
-    try:
-        _get_client().delete_collection(COLLECTION_NAME)
-    except NotFoundError:
-        pass
+    global _chunks, _index
+    _chunks = []
+    _index = None
